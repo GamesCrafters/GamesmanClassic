@@ -32,11 +32,6 @@ close_on_timeout: bool = False
 
 start_time = time.time()
 _server_process = psutil.Process()
-_server_process.cpu_percent()
-
-def format_time(seconds: float) -> str:
-    seconds = int(seconds)
-    return f"{seconds // 86400}d {(seconds % 86400) // 3600}h {(seconds % 3600) // 60}m {seconds % 60}s"
 
 # Seconds to wait for a response from the process before sending timeout_msh
 subprocess_response_timeout: int = 5
@@ -140,7 +135,7 @@ class GameRequestHandler(http.server.BaseHTTPRequestHandler):#
         # request, otherwise the server will hang
         self.close_connection = False
 
-        if self.path == '/health':
+        if urllib.parse.urlparse(self.path).path.rstrip('/') == '/health':
             self.handle_health()
             return
                 
@@ -213,31 +208,20 @@ class GameRequestHandler(http.server.BaseHTTPRequestHandler):#
         self.server.log.debug(f"Sent response {response}")
 
     def handle_health(self):
-        cpu = _server_process.cpu_percent()
-        memory = _server_process.memory_percent()
-
-        issues = []
-        if cpu > 90:
-            issues.append(f"high CPU usage: {cpu:.2f}%")
-        if memory > 90:
-            issues.append(f"high memory usage: {memory:.2f}%")
-
-        status = 'degraded' if issues else 'ok'
-
+        # Liveness only: answering at all means the server is up. Whether solved
+        # data can be read is checked by the canaries in UWAPI's /health/.
+        # Games run in child processes that start on demand and exit when idle.
         body = {
-            'status': status,
-            'uptime': format_time(time.time() - start_time),
-            'cpu_usage': f"{cpu:.2f}%",
-            'memory_usage': f"{memory:.2f}%",
+            'status': 'ok',
+            'uptimeSeconds': int(time.time() - start_time),
+            'rssMb': round(_server_process.memory_info().rss / 2**20, 1),
+            'gameProcesses': len(_server_process.children()),
             'timestamp': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         }
 
-        if issues:
-            body['issues'] = issues
-
         response = json.dumps(body).encode('utf-8')
         self.close_connection = True
-        self.send_response(503 if issues else 200)
+        self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(response)))
         self.send_header('Access-Control-Allow-Origin', '*')
