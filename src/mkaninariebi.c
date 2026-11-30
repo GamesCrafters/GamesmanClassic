@@ -173,6 +173,36 @@ static int gInitialPieces = 5;
 static int gWinCount = 3;
 static int gCurrentCol = 2;
 
+#define KANI_INTERMEDIATE_FLAG ((POSITION)1 << 63)
+#define KANI_MULTIPART_STATE_CAPACITY 32768
+#define KANI_MULTIPART_HASH_SIZE 65536
+#define KANI_PART_MOVE_FLAG (1U << 30)
+
+enum {
+    KANI_PART_MAIN_MOVE = 1,
+    KANI_PART_CURRENT,
+    KANI_PART_PROMOTION,
+    KANI_PART_END,
+    KANI_PART_BOND_MOVE,
+    KANI_PART_BOND_CURRENT,
+    KANI_PART_BOND_PROMOTION
+};
+
+typedef struct {
+    int parent;
+    unsigned int action;
+    int turn;
+    int board[MAX_BOARD_SIZE];
+} KANI_INTERMEDIATE_STATE;
+
+static KANI_INTERMEDIATE_STATE
+    gMultipartStates[KANI_MULTIPART_STATE_CAPACITY];
+static int gMultipartHash[KANI_MULTIPART_HASH_SIZE];
+static int gMultipartStateCount;
+
+MULTIPARTEDGELIST *GenerateMultipartMoveEdges(
+    POSITION position, MOVELIST *moveList, POSITIONLIST *positionList);
+
 /* Four base-(rows+1) digits: P1 crabs, P1 shrimps, P2 crabs,
  * P2 shrimps. Exact material makes promotion and capture irreversible
  * tier transitions; ordinary movement remains loopy within a tier. */
@@ -769,7 +799,12 @@ static void ConfigureVariant(int option) {
     gTierChildrenFunPtr = TierChildren;
     gNumberOfTierPositionsFunPtr = NumberOfTierPositions;
     gTierToStringFunPtr = TierToString;
-    if (gIsInteract) gLoadTierdbArray = FALSE;
+    if (gIsInteract) {
+        gLoadTierdbArray = FALSE;
+        /* The web server only queries tier databases unless --notiers is
+         * given; this lets start_response reset the hash window. */
+        kExclusivelyTierGamesman = gTierGamesman;
+    }
 }
 
 POSITION ActualNumberOfPositions(int option) {
@@ -788,6 +823,7 @@ POSITION ActualNumberOfPositions(int option) {
 void InitializeGame(void) {
     gCanonicalPosition = GetCanonicalPosition;
     gActualNumberOfPositionsOptFunPtr = ActualNumberOfPositions;
+    gGenerateMultipartMoveEdgesFunPtr = GenerateMultipartMoveEdges;
     ConfigureVariant(gVariant);
 
     // If you want formal position strings to
@@ -1134,6 +1170,50 @@ MOVE ConvertTextInputToMove(STRING input) {
  */
 void MoveToString(MOVE move, char *moveStringBuffer) {
     unsigned int encodedMove = (unsigned int)move;
+    if (encodedMove & KANI_PART_MOVE_FLAG) {
+        int type = (int)((encodedMove >> 27) & 7U);
+        int src = (int)(encodedMove & 31U);
+        int dest = (int)((encodedMove >> 5) & 31U);
+        int choice = (int)((encodedMove >> 10) & 3U);
+        char srcCol = 'a' + src % gCols;
+        int srcRow = gRows - src / gCols;
+        char destCol = 'a' + dest % gCols;
+        int destRow = gRows - dest / gCols;
+
+        switch (type) {
+            case KANI_PART_MAIN_MOVE:
+            case KANI_PART_BOND_MOVE:
+                snprintf(moveStringBuffer, MAX_MOVE_STRING_LENGTH,
+                         "%c%c%d%c%d",
+                         type == KANI_PART_MAIN_MOVE ? 'm' : 'b',
+                         srcCol, srcRow, destCol, destRow);
+                break;
+            case KANI_PART_CURRENT:
+                snprintf(moveStringBuffer, MAX_MOVE_STRING_LENGTH,
+                         "current%c", choice == CURRENT_UP ? 'U' : 'D');
+                break;
+            case KANI_PART_BOND_CURRENT:
+                snprintf(moveStringBuffer, MAX_MOVE_STRING_LENGTH,
+                         "bondCurrent%c", choice == CURRENT_UP ? 'U' : 'D');
+                break;
+            case KANI_PART_PROMOTION:
+                snprintf(moveStringBuffer, MAX_MOVE_STRING_LENGTH,
+                         "promote%c", choice ? 'Y' : 'N');
+                break;
+            case KANI_PART_BOND_PROMOTION:
+                snprintf(moveStringBuffer, MAX_MOVE_STRING_LENGTH,
+                         "bondPromote%c", choice ? 'Y' : 'N');
+                break;
+            case KANI_PART_END:
+                snprintf(moveStringBuffer, MAX_MOVE_STRING_LENGTH, "end");
+                break;
+            default:
+                moveStringBuffer[0] = '\0';
+                break;
+        }
+        return;
+    }
+
     unsigned int mainPart = encodedMove & PART_MASK;
     unsigned int bondPart = (encodedMove >> PART_BITS) & PART_MASK;
     int src, dest, current, promote;
@@ -1156,6 +1236,269 @@ void MoveToString(MOVE move, char *moveStringBuffer) {
                      (current == CURRENT_DOWN ? "d" : ""),
                  promote ? "p" : "");
     }
+}
+
+static unsigned int PackMultipartAction(int type, int src, int dest,
+                                        int choice) {
+    return ((unsigned int)type << 16) | ((unsigned int)src << 11) |
+        ((unsigned int)dest << 6) | (unsigned int)choice;
+}
+
+static MOVE PackMultipartMove(int type, int src, int dest, int choice) {
+    return (MOVE)(KANI_PART_MOVE_FLAG | ((unsigned int)type << 27) |
+        (unsigned int)src | ((unsigned int)dest << 5) |
+        ((unsigned int)choice << 10));
+}
+
+static POSITION InternMultipartState(int parent, unsigned int action,
+                                     const int board[MAX_BOARD_SIZE],
+                                     int turn) {
+    unsigned int slot = (((unsigned int)(parent + 1) * 2654435761U) ^
+        (action * 2246822519U)) & (KANI_MULTIPART_HASH_SIZE - 1U);
+
+    while (gMultipartHash[slot] >= 0) {
+        int index = gMultipartHash[slot];
+        KANI_INTERMEDIATE_STATE *state = &gMultipartStates[index];
+        if (state->parent == parent && state->action == action) {
+            return KANI_INTERMEDIATE_FLAG | (POSITION)(index + 1);
+        }
+        slot = (slot + 1U) & (KANI_MULTIPART_HASH_SIZE - 1U);
+    }
+
+    if (gMultipartStateCount >= KANI_MULTIPART_STATE_CAPACITY) {
+        return NULL_POSITION;
+    }
+    {
+        int index = gMultipartStateCount++;
+        KANI_INTERMEDIATE_STATE *state = &gMultipartStates[index];
+        state->parent = parent;
+        state->action = action;
+        state->turn = turn;
+        memcpy(state->board, board, (size_t)gBoardSize * sizeof(int));
+        gMultipartHash[slot] = index;
+        return KANI_INTERMEDIATE_FLAG | (POSITION)(index + 1);
+    }
+}
+
+static POSITION AddMultipartEdge(MULTIPARTEDGELIST **edges, POSITION root,
+                                 int parent, int type, int src, int dest,
+                                 int choice, const int board[MAX_BOARD_SIZE],
+                                 int turn, int final, MOVE fullMove,
+                                 int *childIndex) {
+    POSITION from = parent < 0
+        ? NULL_POSITION : KANI_INTERMEDIATE_FLAG | (POSITION)(parent + 1);
+    POSITION to = NULL_POSITION;
+    unsigned int action = PackMultipartAction(type, src, dest, choice);
+    MOVE partMove = PackMultipartMove(type, src, dest, choice);
+
+    if (!final) {
+        to = InternMultipartState(parent, action, board, turn);
+        if (to == NULL_POSITION) return NULL_POSITION;
+        *childIndex = (int)((to & ~KANI_INTERMEDIATE_FLAG) - 1);
+    }
+    *edges = CreateMultipartEdgeListNode(from, to, partMove,
+                                         final ? fullMove : 0, *edges);
+    return final ? root : to;
+}
+
+/* True if some full move starts with mainPart and continues with a Bond. */
+static int HasBondContinuation(MOVELIST *moves, unsigned int mainPart) {
+    for (; moves != NULL; moves = moves->next) {
+        unsigned int encoded = (unsigned int)moves->move;
+        if ((encoded & BOND_FLAG) && (encoded & PART_MASK) == mainPart) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+MULTIPARTEDGELIST *GenerateMultipartMoveEdges(
+    POSITION position, MOVELIST *moveList, POSITIONLIST *positionList) {
+    MULTIPARTEDGELIST *edges = NULL;
+    MOVELIST *allMoves = moveList;
+    int parentBoard[MAX_BOARD_SIZE];
+    int player = UnhashPosition(position, parentBoard);
+
+    memset(gMultipartHash, 0xff, sizeof(gMultipartHash));
+    gMultipartStateCount = 0;
+
+    while (moveList != NULL && positionList != NULL) {
+        unsigned int encodedMove = (unsigned int)moveList->move;
+        unsigned int mainPart = encodedMove & PART_MASK;
+        unsigned int bondPart = (encodedMove >> PART_BITS) & PART_MASK;
+        int hasBond = (encodedMove & BOND_FLAG) != 0;
+        /* An explicit End part is only needed to decline an optional Bond.
+         * Otherwise the last main-move part completes the turn directly. */
+        int endsAfterMain = !hasBond &&
+            !HasBondContinuation(allMoves, mainPart);
+        int mainSrc, mainDest, mainCurrent, mainPromote;
+        int mainHasCurrent, mainCanPromote;
+        int stateIndex = -1;
+        int nextIndex = -1;
+        int mainPreview[MAX_BOARD_SIZE];
+        int afterMain[MAX_BOARD_SIZE];
+
+        UnpackPart(mainPart, &mainSrc, &mainDest,
+                   &mainCurrent, &mainPromote);
+        mainHasCurrent = mainDest % gCols == gCurrentCol;
+        mainCanPromote = IsCrab(parentBoard[mainSrc]) &&
+            mainDest % gCols == (player == 1 ? gCols - 1 : 0);
+
+        memcpy(mainPreview, parentBoard, (size_t)gBoardSize * sizeof(int));
+        MovePiece(mainPreview, mainSrc, mainDest);
+        if (!mainHasCurrent && !mainCanPromote) {
+            memcpy(mainPreview, parentBoard,
+                   (size_t)gBoardSize * sizeof(int));
+            ApplyPart(mainPreview, mainPart, player);
+        }
+        if (AddMultipartEdge(&edges, position, stateIndex,
+                KANI_PART_MAIN_MOVE, mainSrc, mainDest, 0, mainPreview,
+                player, endsAfterMain && !mainHasCurrent && !mainCanPromote,
+                moveList->move, &nextIndex) == NULL_POSITION) {
+            goto multipart_state_limit;
+        }
+        if (endsAfterMain && !mainHasCurrent && !mainCanPromote) {
+            goto next_move;
+        }
+        stateIndex = nextIndex;
+
+        if (mainHasCurrent) {
+            int currentPreview[MAX_BOARD_SIZE];
+            memcpy(currentPreview, parentBoard,
+                   (size_t)gBoardSize * sizeof(int));
+            MovePiece(currentPreview, mainSrc, mainDest);
+            {
+                int finalSquare = CurrentDestination(
+                    currentPreview, mainDest, mainCurrent);
+                if (finalSquare != mainDest) {
+                    MovePiece(currentPreview, mainDest, finalSquare);
+                }
+            }
+            if (!mainCanPromote) {
+                memcpy(currentPreview, parentBoard,
+                       (size_t)gBoardSize * sizeof(int));
+                ApplyPart(currentPreview, mainPart, player);
+            }
+            if (AddMultipartEdge(&edges, position, stateIndex,
+                    KANI_PART_CURRENT, 0, 0, mainCurrent, currentPreview,
+                    player, endsAfterMain && !mainCanPromote,
+                    moveList->move, &nextIndex) == NULL_POSITION) {
+                goto multipart_state_limit;
+            }
+            if (endsAfterMain && !mainCanPromote) {
+                goto next_move;
+            }
+            stateIndex = nextIndex;
+        }
+
+        if (mainCanPromote) {
+            int promotionPreview[MAX_BOARD_SIZE];
+            memcpy(promotionPreview, parentBoard,
+                   (size_t)gBoardSize * sizeof(int));
+            ApplyPart(promotionPreview, mainPart, player);
+            if (AddMultipartEdge(&edges, position, stateIndex,
+                    KANI_PART_PROMOTION, 0, 0, mainPromote,
+                    promotionPreview, player, endsAfterMain, moveList->move,
+                    &nextIndex) == NULL_POSITION) {
+                goto multipart_state_limit;
+            }
+            if (endsAfterMain) {
+                goto next_move;
+            }
+            stateIndex = nextIndex;
+        }
+
+        memcpy(afterMain, parentBoard,
+               (size_t)gBoardSize * sizeof(int));
+        ApplyPart(afterMain, mainPart, player);
+
+        if (!hasBond) {
+            if (AddMultipartEdge(&edges, position, stateIndex,
+                    KANI_PART_END, 0, 0, 0, afterMain, player, 1,
+                    moveList->move, &nextIndex) == NULL_POSITION) {
+                goto multipart_state_limit;
+            }
+        } else {
+            int bondSrc, bondDest, bondCurrent, bondPromote;
+            int bondHasCurrent, bondCanPromote;
+            int bondPreview[MAX_BOARD_SIZE];
+
+            UnpackPart(bondPart, &bondSrc, &bondDest,
+                       &bondCurrent, &bondPromote);
+            bondHasCurrent = bondDest % gCols == gCurrentCol;
+            bondCanPromote = IsCrab(afterMain[bondSrc]) &&
+                bondDest % gCols == (player == 1 ? gCols - 1 : 0);
+
+            memcpy(bondPreview, afterMain,
+                   (size_t)gBoardSize * sizeof(int));
+            MovePiece(bondPreview, bondSrc, bondDest);
+            if (!bondHasCurrent && !bondCanPromote) {
+                memcpy(bondPreview, afterMain,
+                       (size_t)gBoardSize * sizeof(int));
+                ApplyPart(bondPreview, bondPart, player);
+            }
+            if (AddMultipartEdge(&edges, position, stateIndex,
+                    KANI_PART_BOND_MOVE, bondSrc, bondDest, 0,
+                    bondPreview, player,
+                    !bondHasCurrent && !bondCanPromote,
+                    moveList->move, &nextIndex) == NULL_POSITION) {
+                goto multipart_state_limit;
+            }
+            if (bondHasCurrent || bondCanPromote) {
+                stateIndex = nextIndex;
+                if (bondHasCurrent) {
+                    int currentPreview[MAX_BOARD_SIZE];
+                    memcpy(currentPreview, afterMain,
+                           (size_t)gBoardSize * sizeof(int));
+                    MovePiece(currentPreview, bondSrc, bondDest);
+                    {
+                        int finalSquare = CurrentDestination(
+                            currentPreview, bondDest, bondCurrent);
+                        if (finalSquare != bondDest) {
+                            MovePiece(currentPreview, bondDest, finalSquare);
+                        }
+                    }
+                    if (!bondCanPromote) {
+                        memcpy(currentPreview, afterMain,
+                               (size_t)gBoardSize * sizeof(int));
+                        ApplyPart(currentPreview, bondPart, player);
+                    }
+                    if (AddMultipartEdge(&edges, position, stateIndex,
+                            KANI_PART_BOND_CURRENT, 0, 0, bondCurrent,
+                            currentPreview, player, !bondCanPromote,
+                            moveList->move, &nextIndex) == NULL_POSITION) {
+                        goto multipart_state_limit;
+                    }
+                    if (!bondCanPromote) {
+                        stateIndex = -1;
+                    } else {
+                        stateIndex = nextIndex;
+                    }
+                }
+                if (bondCanPromote) {
+                    int promotionPreview[MAX_BOARD_SIZE];
+                    memcpy(promotionPreview, afterMain,
+                           (size_t)gBoardSize * sizeof(int));
+                    ApplyPart(promotionPreview, bondPart, player);
+                    if (AddMultipartEdge(&edges, position, stateIndex,
+                            KANI_PART_BOND_PROMOTION, 0, 0, bondPromote,
+                            promotionPreview, player, 1, moveList->move,
+                            &nextIndex) == NULL_POSITION) {
+                        goto multipart_state_limit;
+                    }
+                }
+            }
+        }
+next_move:
+        moveList = moveList->next;
+        positionList = positionList->next;
+    }
+    return edges;
+
+multipart_state_limit:
+    fprintf(stderr, "ERROR: Kani multipart state limit exceeded.\n");
+    FreeMultipartEdgeList(edges);
+    return NULL;
 }
 
 /**
@@ -1221,7 +1564,7 @@ void GameSpecificMenu(void) {
         const VARIANT *variant = &kVariants[option];
         printf("%d: %s (%dx%d, %s bonding)\n", option + 1,
                variant->name, variant->rows, variant->cols,
-               variant->mixedBonding ? "mixed" : "same-type");
+               variant->mixedBonding ? "mixed" : "same");
     }
     printf("Select variant: ");
     if (scanf("%d", &option) != 1) {
@@ -1311,6 +1654,14 @@ POSITION StringToPosition(char *positionString) {
                 default: return NULL_POSITION;
             }
         }
+        if (gIsInteract && gHashWindowInitialized) {
+            int counts[5] = {0};
+            for (i = 0; i < gBoardSize; ++i) ++counts[decoded[i]];
+            if (!ValidPieceConfiguration(counts)) return NULL_POSITION;
+            /* Each web request can jump to a different material tier. Lookup
+             * tables read values on demand, so no tier arrays need loading. */
+            gInitializeHashWindow(EncodeTier(counts), FALSE);
+        }
         return HashBoard(decoded, turn);
 	}
 	return NULL_POSITION;
@@ -1343,13 +1694,31 @@ POSITION StringToPosition(char *positionString) {
 void PositionToAutoGUIString(POSITION position, char *autoguiPositionStringBuffer) {
     static const char pieceChars[] = "-CScs";
     int board[MAX_BOARD_SIZE];
-    char boardString[MAX_BOARD_SIZE + 1];
-    int turn = UnhashPosition(position, board);
+    char boardString[MAX_BOARD_SIZE + 6];
+    int turn;
     int i;
+
+    if (position & KANI_INTERMEDIATE_FLAG) {
+        POSITION stateId = position & ~KANI_INTERMEDIATE_FLAG;
+        if (stateId == 0 || stateId > (POSITION)gMultipartStateCount) {
+            autoguiPositionStringBuffer[0] = '\0';
+            return;
+        }
+        {
+            KANI_INTERMEDIATE_STATE *state =
+                &gMultipartStates[(size_t)(stateId - 1)];
+            memcpy(board, state->board, (size_t)gBoardSize * sizeof(int));
+            turn = state->turn;
+        }
+    } else {
+        turn = UnhashPosition(position, board);
+    }
+
     for (i = 0; i < gBoardSize; ++i) {
         boardString[i] = pieceChars[board[i]];
     }
-    boardString[gBoardSize] = '\0';
+    memset(boardString + gBoardSize, '-', 5);
+    boardString[gBoardSize + 5] = '\0';
     AutoGUIMakePositionString(turn, boardString, autoguiPositionStringBuffer);
 }
 
@@ -1372,12 +1741,49 @@ void PositionToAutoGUIString(POSITION position, char *autoguiPositionStringBuffe
  * (See src/core/autoguistrings.h)
  */
 void MoveToAutoGUIString(POSITION position, MOVE move, char *autoguiMoveStringBuffer) {
-    unsigned int part = (unsigned int)move & PART_MASK;
-    int src, dest, current, promote;
+    unsigned int encodedMove = (unsigned int)move;
+    if (encodedMove & KANI_PART_MOVE_FLAG) {
+        int type = (int)((encodedMove >> 27) & 7U);
+        unsigned int src = encodedMove & 31U;
+        unsigned int dest = (encodedMove >> 5) & 31U;
+        int choice = (int)((encodedMove >> 10) & 3U);
+        switch (type) {
+            case KANI_PART_MAIN_MOVE:
+            case KANI_PART_BOND_MOVE:
+                AutoGUIMakeMoveButtonStringM(src, dest, 'x',
+                                              autoguiMoveStringBuffer);
+                break;
+            case KANI_PART_CURRENT:
+            case KANI_PART_BOND_CURRENT:
+                AutoGUIMakeMoveButtonStringA(
+                    choice == CURRENT_UP ? 'U' : 'D',
+                    (unsigned int)(gBoardSize +
+                        (choice == CURRENT_UP ? 0 : 1)),
+                    'c', autoguiMoveStringBuffer);
+                break;
+            case KANI_PART_PROMOTION:
+            case KANI_PART_BOND_PROMOTION:
+                AutoGUIMakeMoveButtonStringA(
+                    choice ? 'Y' : 'N',
+                    (unsigned int)(gBoardSize + (choice ? 2 : 3)),
+                    choice ? 'p' : '-', autoguiMoveStringBuffer);
+                break;
+            case KANI_PART_END:
+                AutoGUIMakeMoveButtonStringA('E',
+                    (unsigned int)(gBoardSize + 4), '-',
+                    autoguiMoveStringBuffer);
+                break;
+            default:
+                AutoGUIWriteEmptyString(autoguiMoveStringBuffer);
+                break;
+        }
+        return;
+    }
+
     (void)position;
-    UnpackPart(part, &src, &dest, &current, &promote);
-    (void)current;
-    (void)promote;
-    AutoGUIMakeMoveButtonStringM((unsigned int)src, (unsigned int)dest,
-                                'x', autoguiMoveStringBuffer);
+    /*
+     * Every Kani full turn is represented by partMoves so the UI can
+     * render its current, promotion, and optional Bond choices distinctly.
+     */
+    AutoGUIWriteEmptyString(autoguiMoveStringBuffer);
 }
