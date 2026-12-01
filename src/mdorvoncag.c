@@ -360,11 +360,16 @@ MOVELIST *GenerateMoves(POSITION position)
           int next = (i + 1) % 4;
           int prev = (i + (4 - 1)) % 4;
           int center = 0;
+          /* Nodes 2 and 4 border next, prev and the center, so each empty
+             neighbor is its own legal move. These were chained with else-if,
+             which hid every move after the first. */
           if (board[next] == ' ') {
             moves = CreateMovelistNode(ENCODE_MOVE(i, next), moves);
-          } else if (board[prev] == ' ') {
+          }
+          if (board[prev] == ' ') {
             moves = CreateMovelistNode(ENCODE_MOVE(i, prev), moves);
-          } else if (board[center] == ' ' && (i == 4 || i == 2)) {
+          }
+          if (board[center] == ' ' && (i == 4 || i == 2)) {
             moves = CreateMovelistNode(ENCODE_MOVE(i, center), moves);
           }
       }
@@ -650,18 +655,62 @@ POSITION ActualNumberOfPositions(int variant)
 }
 
 
+/* AutoGUI uses 'x' for Player 1's pieces, 'o' for Player 2's and '-' for an
+   empty node, matching the charImages this game is served with. Internally the
+   board holds playerPiece[1] ('X'), playerPiece[2] ('O') and ' '. */
+
 POSITION StringToPosition(char *positionString) {
-	(void) positionString;
-	return NULL_POSITION;
+	int turn;
+	char *autoguiBoard;
+	if (!ParseStandardOnelinePositionString(positionString, &turn, &autoguiBoard)) {
+		return NULL_POSITION;
+	}
+	if (strlen(autoguiBoard) != (size_t) BOARD_SIZE) {
+		return NULL_POSITION;
+	}
+	char board[BOARD_SIZE];
+	int numX = 0, numO = 0;
+	for (int i = 0; i < BOARD_SIZE; i++) {
+		switch (autoguiBoard[i]) {
+			case 'x': board[i] = playerPiece[1]; numX++; break;
+			case 'o': board[i] = playerPiece[2]; numO++; break;
+			case '-': board[i] = ' '; break;
+			default: return NULL_POSITION;
+		}
+	}
+	/* Reject boards the hash was not initialized for, rather than letting
+	   generic_hash_hash abort the process on API input. Each player places
+	   exactly two pieces, alternating, so neither can lead by more than one. */
+	if (numX > 2 || numO > 2 || numX - numO > 1 || numO - numX > 1) {
+		return NULL_POSITION;
+	}
+	return generic_hash_hash(board, turn);
 }
 
 void PositionToAutoGUIString(POSITION position, char *autoguiPositionStringBuffer) {
-	(void) position;
-	(void) autoguiPositionStringBuffer;
+	char board[BOARD_SIZE];
+	generic_hash_unhash(position, board);
+	char autoguiBoard[BOARD_SIZE + 1];
+	for (int i = 0; i < BOARD_SIZE; i++) {
+		if (board[i] == playerPiece[1]) {
+			autoguiBoard[i] = 'x';
+		} else if (board[i] == playerPiece[2]) {
+			autoguiBoard[i] = 'o';
+		} else {
+			autoguiBoard[i] = '-';
+		}
+	}
+	autoguiBoard[BOARD_SIZE] = '\0';
+	AutoGUIMakePositionString(generic_hash_turn(position), autoguiBoard, autoguiPositionStringBuffer);
 }
 
 void MoveToAutoGUIString(POSITION position, MOVE move, char *autoguiMoveStringBuffer) {
 	(void) position;
-	(void) move;
-	(void) autoguiMoveStringBuffer;
+	if (IS_ENCODED_MOVE(move)) {
+		/* A slide: draw an arrow from the vacated node to the occupied one. */
+		AutoGUIMakeMoveButtonStringM(DECODE_MOVE_START(move), DECODE_MOVE_END(move), 'x', autoguiMoveStringBuffer);
+	} else {
+		/* A placement during the opening: a button on the empty node. */
+		AutoGUIMakeMoveButtonStringA('-', move, 'x', autoguiMoveStringBuffer);
+	}
 }
