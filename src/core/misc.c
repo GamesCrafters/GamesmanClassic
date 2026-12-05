@@ -397,21 +397,38 @@ IPOSITIONLIST *StorePositionInIList(POSITION thePosition, IPOSITIONLIST* thePosi
 	if (thePositionList == NULL) {
 		thePositionList = (IPOSITIONLIST *) SafeMalloc(sizeof(IPOSITIONLIST));
 		thePositionList->size = 0;
+		thePositionList->compact = (gNumberOfPositions <= 0x100000000ULL);
 		thePositionList->head = (IPOSITIONSUBLIST *) SafeMalloc(sizeof(IPOSITIONSUBLIST));
 		thePositionList->tail = thePositionList->head;
-		thePositionList->tail->positions = (POSITION *) SafeMalloc(IPOSITION_SUBLIST_SIZE * sizeof(POSITION));
+		thePositionList->tail->positions = SafeMalloc(IPOSITION_SUBLIST_SIZE *
+			(thePositionList->compact ? sizeof(unsigned int) : sizeof(POSITION)));
 		thePositionList->tail->next = NULL;
 	} else if ((thePositionList->size & IPOSITION_MASK) == 0) {
 		IPOSITIONSUBLIST *tmp = (IPOSITIONSUBLIST *) SafeMalloc(sizeof(IPOSITIONSUBLIST));
 		thePositionList->tail->next = tmp;
 		thePositionList->tail = tmp;
-		thePositionList->tail->positions = (POSITION *) SafeMalloc(IPOSITION_SUBLIST_SIZE * sizeof(POSITION));
+		thePositionList->tail->positions = SafeMalloc(IPOSITION_SUBLIST_SIZE *
+			(thePositionList->compact ? sizeof(unsigned int) : sizeof(POSITION)));
 		thePositionList->tail->next = NULL;
 	}
 
-	thePositionList->tail->positions[thePositionList->size & IPOSITION_MASK] = thePosition;
+	unsigned long long idx = thePositionList->size & IPOSITION_MASK;
+	if (thePositionList->compact) {
+		if (thePosition > 0xFFFFFFFFULL)
+			ExitStageRightErrorString("Error: position too large for a compact IPOSITIONLIST!\n");
+		((unsigned int *) thePositionList->tail->positions)[idx] = (unsigned int) thePosition;
+	} else {
+		((POSITION *) thePositionList->tail->positions)[idx] = thePosition;
+	}
 	thePositionList->size += 1;
 	return thePositionList;
+}
+
+POSITION IPositionAt(IPOSITIONSUBLIST *sublist, BOOLEAN compact, unsigned long long idx)
+{
+	if (compact)
+		return ((unsigned int *) sublist->positions)[idx];
+	return ((POSITION *) sublist->positions)[idx];
 }
 
 /* Stores pos as the new head of the position list and return the new head.

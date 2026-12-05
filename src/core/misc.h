@@ -46,6 +46,7 @@ POSITIONLIST*   CopyPositionList                (POSITIONLIST* list);
 
 IPOSITIONLIST*  StorePositionInIList(POSITION thePosition, IPOSITIONLIST* thePositionList);
 void            FreeIPositionList(IPOSITIONLIST* ptr);
+POSITION        IPositionAt(IPOSITIONSUBLIST* sublist, BOOLEAN compact, unsigned long long idx);
 void            FreeMultipartEdgeList(MULTIPARTEDGELIST* ptr);
 
 void            AddPositionToQueue              (POSITION pos, POSITIONQUEUE** tail);
