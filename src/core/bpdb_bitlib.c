@@ -33,6 +33,9 @@
 #include "gamesman.h"
 #include "bpdb_bitlib.h"
 
+/* Largest number of bytes passed to a single gzread()/gzwrite() call. */
+#define BITLIB_MAX_GZ_CHUNK (1U << 30)
+
 
 /*++
 
@@ -131,9 +134,16 @@ bitlib_file_write_bytes(
 {
 	GMSTATUS status = STATUS_SUCCESS;
 
-	if(gzwrite(file, buffer, length) != (int) length) {
-		status = STATUS_BAD_COMPRESSION;
-		BPDB_TRACE("bitlib_file_write_bytes()", "call to gzwrite returned an improper value", status);
+	/* gzwrite() takes at most INT_MAX bytes per call, so write in chunks. */
+	while (length > 0) {
+		UINT32 chunk = (length > BITLIB_MAX_GZ_CHUNK) ? BITLIB_MAX_GZ_CHUNK : length;
+		if(gzwrite(file, buffer, chunk) != (int) chunk) {
+			status = STATUS_BAD_COMPRESSION;
+			BPDB_TRACE("bitlib_file_write_bytes()", "call to gzwrite returned an improper value", status);
+			break;
+		}
+		buffer += chunk;
+		length -= chunk;
 	}
 
 	return status;
@@ -171,12 +181,26 @@ bitlib_file_read_bytes(
 {
 	GMSTATUS status = STATUS_SUCCESS;
 	int ret = 0;
+	UINT32 done = 0;
 
-	if((ret = gzread(file, buffer, length)) <= 0) {
-		status = STATUS_BAD_DECOMPRESSION;
-		// Commented out because, when using level files, this isn't always an "error"...
-		//BPDB_TRACE("bitlib_file_read_bytes()", "call to gzread returned a failed value", status);
-		//printf("Gzip error: %s\n", gzerror(file, &ret));
+	/* gzread() takes at most INT_MAX bytes per call, so read in chunks.
+	   As before, only a failed first read is an error; a short read ends
+	   the loop. */
+	while (done < length) {
+		UINT32 chunk = (length - done > BITLIB_MAX_GZ_CHUNK) ? BITLIB_MAX_GZ_CHUNK : length - done;
+		if((ret = gzread(file, buffer + done, chunk)) <= 0) {
+			if (done == 0) {
+				status = STATUS_BAD_DECOMPRESSION;
+			}
+			// Commented out because, when using level files, this isn't always an "error"...
+			//BPDB_TRACE("bitlib_file_read_bytes()", "call to gzread returned a failed value", status);
+			//printf("Gzip error: %s\n", gzerror(file, &ret));
+			break;
+		}
+		done += (UINT32) ret;
+		if ((UINT32) ret < chunk) {
+			break;
+		}
 	}
 
 	return status;
