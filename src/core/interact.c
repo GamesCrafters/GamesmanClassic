@@ -304,11 +304,13 @@ void ServerInteractLoop(void) {
 							if (currEdge->from != NULL_POSITION) {
 								PositionToAutoGUIString(currEdge->from, positionStringBuffer);
 								printf(",\"from\":\"%s\"", positionStringBuffer);
+								printf(",\"fromId\":\"" POSITION_FORMAT "\"", currEdge->from);
 							}
 
 							if (currEdge->to != NULL_POSITION) {
 								PositionToAutoGUIString(currEdge->to, positionStringBuffer);
 								printf(",\"to\":\"%s\"", positionStringBuffer);
+								printf(",\"toId\":\"" POSITION_FORMAT "\"", currEdge->to);
 							} else {
 								MoveToString(currEdge->fullMove, moveStringBuffer);
 								printf(",\"full\":\"%s\"", moveStringBuffer);
