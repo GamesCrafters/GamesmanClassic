@@ -1375,7 +1375,7 @@ void LoopyParentsHelper(IPOSITIONLIST* list, VALUE valueParents, REMOTENESS remo
 	unsigned long long idx = 0;
 	IPOSITIONSUBLIST *currISL = list->head;
 	while (idx < list->size) {
-		child = currISL->positions[idx & 1023];
+		child = IPositionAt(currISL, list->compact, idx & 1023);
 		idx++;
 		if ((idx & 1023) == 0)
 			currISL = currISL->next;
