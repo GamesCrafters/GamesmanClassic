@@ -77,7 +77,9 @@ STATICMESSAGE;
 
 typedef struct ipositionlistsublist
 {
-	POSITION *positions;
+	/* An array of POSITION, or of unsigned int if the owning list is compact.
+	   Read entries with IPositionAt(). */
+	void *positions;
 	struct ipositionlistsublist *next;
 }
 IPOSITIONSUBLIST;
@@ -85,6 +87,9 @@ IPOSITIONSUBLIST;
 typedef struct ipositionlist
 {
 	unsigned long long size;
+	/* TRUE if positions are stored as 32-bit values, which is done when every
+	   position is below 2^32 (gNumberOfPositions <= 2^32) to halve memory. */
+	BOOLEAN compact;
 	struct ipositionlistsublist *head;
 	struct ipositionlistsublist *tail;
 }
